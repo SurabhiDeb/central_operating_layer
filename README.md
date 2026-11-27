@@ -1,8 +1,10 @@
-# EarlyEcho — Private AI Operating Layer
+# Central Operating Layer -- Organisational Memory and Knowledge System
 
-EarlyEcho is a done-for-you, single-tenant AI operating layer for small businesses. It captures everything a company knows — decisions, processes, client facts, beliefs — from Slack, email, and uploaded documents, verifies it with a critic agent, stores it in a three-layer memory system, and makes it queryable by the team in plain English.
+An organisational memory system. It ingests a company's Slack messages, email and uploaded documents, extracts structured facts from them with an LLM, scores each fact with a critic before storing it, and makes the result queryable in plain English with the source cited.
 
-Each client runs on their own dedicated server. No shared infrastructure. No shared data.
+The design question behind it is what a system has to do before an extracted fact can be treated as organisational knowledge rather than as model output. Extraction alone is not enough, so the pipeline routes uncertain and contradictory facts to a human instead of storing them.
+
+Single-tenant by design. Each deployment runs its own database, its own graph store and its own process, with no shared infrastructure between organisations.
 
 ---
 
@@ -15,7 +17,7 @@ Data Sources (Slack, Gmail, CSV, Documents)
   Pre-filter (noise removal)
         │
         ▼
-  Extractor (LLM — gpt-4o-mini)
+  Extractor (LLM)
         │
         ▼
   Critic Agent (confidence scoring)
@@ -30,8 +32,39 @@ Auto-approve  Human queue   Auto-reject
 Three-layer memory:
   ├── Episodic  (PostgreSQL + pgvector)  — semantic search
   ├── Semantic  (Kuzu graph DB)          — entity relationships
-  └── Procedural (BusinessProfile)      — org-level config & rules
+  └── Procedural (BusinessProfile)       — org-level config & rules
 ```
+
+---
+
+## Evaluation
+
+Extraction quality was iterated against a hand-labelled set of 150 Slack messages, improving precision from 79% to 88%.
+
+That figure is a **development-set number**. The same 150 messages drove every prompt and threshold change, there is no held-out split, and the labels were written by one person. It is evidence that the iteration worked on the cases it was tuned on, and it is not an estimate of performance on a new corpus.
+
+The repo carries the machinery for ongoing evaluation, which is separate from the above:
+
+- `models/golden_evals.py` stores question and answer pairs per org with scores.
+- `services/evaluator.py` runs them.
+- `POST /context/evals/{org_id}` adds a pair, `POST /context/evals/{org_id}/run` runs the set.
+- `_run_all_evals` runs monthly against every org.
+
+Recall and the critic's own calibration are unmeasured. The critic decides what enters memory, so whether its confidence scores are calibrated is the measurement that matters most and it has not been made.
+
+## Confidence thresholds
+
+The two routing thresholds are the most consequential numbers in the system.
+
+| Score | Route |
+|---|---|
+| ≥ 0.7 | auto-approve, store |
+| 0.5 to 0.69 | human review queue |
+| < 0.5 | auto-reject, logged |
+
+TODO: state where 0.7 and 0.5 came from. If they were chosen against the 150-message set, say so, because that is the same development-set problem as above. If they were chosen by judgement, say that instead. They are currently presented as given, and a reader will ask.
+
+Per-entity-type overrides live in `BusinessProfile.approval_rules`.
 
 ---
 
@@ -44,11 +77,12 @@ Three-layer memory:
 | Graph DB | Kuzu (embedded, per-org) |
 | ORM | SQLAlchemy |
 | Pipeline orchestration | LangGraph |
-| AI model (extraction, chat, agent) | gpt-4o via OpenAI-compatible API |
-| AI model (briefing, critic) | gpt-4o-mini |
+| AI model (chat, agent) | gpt-4o via OpenAI-compatible API |
+| AI model (extraction, critic, briefing) | gpt-4o-mini |
+| Embeddings | text-embedding-ada-002, 1536 dimensions |
 | Scheduler | APScheduler |
 | Slack integration | Slack Bot Token + Nango OAuth |
-| Gmail integration | Google OAuth 2.0 (BYOK — client provides own credentials) |
+| Gmail integration | Google OAuth 2.0 (BYOK) |
 | Email inbound | Mailgun BCC webhook |
 | Frontend | Vanilla JS dashboard (single HTML file) |
 | Production supervisor | systemd |
@@ -90,7 +124,7 @@ private_operating_layer/
 │   └── limits.py                # Belief-based action guardrails
 │
 ├── services/
-│   ├── briefing.py              # Daily briefing generation (gpt-4o-mini, cached)
+│   ├── briefing.py              # Daily briefing generation, cached
 │   ├── chat.py                  # Chat with memory retrieval + citation
 │   ├── compile_context.py       # Assembles full context snapshot for an org
 │   ├── heartbeat.py             # Dead man's switch — beat() and check_all()
@@ -132,8 +166,7 @@ private_operating_layer/
 │   └── earlyecho-watchdog.timer
 │
 └── static/
-    ├── index.html               # Dashboard
-    
+    └── index.html               # Dashboard
 ```
 
 ---
@@ -169,75 +202,63 @@ Org-level configuration stored in PostgreSQL.
 
 ## Ingestion Pipeline (LangGraph)
 
-Every piece of content — Slack message, email, CSV row, uploaded document — goes through the same three-node LangGraph pipeline.
+Every piece of content, whether a Slack message, an email, a CSV row or an uploaded document, goes through the same three-node pipeline.
 
 ### Node 1: Extract
-Calls gpt-4o-mini with the raw content. Returns a list of structured entities (type, name, content) and relationships (from, to, type).
+Calls the fast model with the raw content. Returns a list of structured entities (type, name, content) and relationships (from, to, type).
 
 ### Node 2: Critic
-For each entity, calls gpt-4o-mini again to score confidence (0.0–1.0) and verify the extraction makes sense in context.
-
-Routing:
-- `score ≥ 0.7` → auto-approved, goes to store node
-- `0.5 ≤ score < 0.7` → sent to human review queue (PendingEntity table)
-- `score < 0.5` → silently rejected, logged
+For each entity, calls the fast model again to score confidence from 0.0 to 1.0 and verify the extraction makes sense in context. Routing is by the thresholds above.
 
 ### Node 3: Store
 For auto-approved entities:
-1. Deduplication check — if same name + type already exists as active, skip
-2. Generate embedding and store in `entities` table
-3. Write entity node to Kuzu
-4. Run contradiction check against existing memory — if conflict found, surface as a reviewable item in the pending queue
+1. Deduplication check. If the same name and type already exists as active, skip.
+2. Generate embedding and store in `entities`.
+3. Write entity node to Kuzu.
+4. Run contradiction check against existing memory. If a conflict is found, surface it as a reviewable item in the pending queue.
 
-For pending entities: written to `pending_entities` with `review_type="standard"`.
+Pending entities are written to `pending_entities` with `review_type="standard"`. Contradictions use `review_type="contradiction"`.
 
-For contradictions: written to `pending_entities` with `review_type="contradiction"`.
-
-Queue cap: if pending queue reaches 20 items, pipeline pauses and logs a warning.
+Queue cap: if the pending queue reaches 20 items, the pipeline pauses and logs a warning.
 
 ---
 
 ## Agent (LangGraph)
 
-The agent is a secretary, not an autonomous system. It only acts on verified memory and is blocked by active company beliefs.
+The agent acts only on verified memory and is blocked by active company beliefs.
 
-### Node 1: Load Memory
-Searches pgvector for relevant facts. If no memory found, blocks immediately — the agent cannot act without verified context.
+**Node 1, Load Memory.** Searches pgvector for relevant facts. If no memory is found, it blocks immediately, because the agent cannot act without verified context.
 
-### Node 2: Check Limits
-Reads active Beliefs from memory. If the requested task conflicts with a stored belief, the action is blocked with an explanation.
+**Node 2, Check Limits.** Reads active Beliefs from memory. If the requested task conflicts with a stored belief, the action is blocked with an explanation.
 
-### Node 3: Execute
-Runs the task:
-- `draft`: drafts content using memory context
-- `flag`: checks for contradictions in the provided statement
+**Node 3, Execute.** Runs the task. `draft` drafts content using memory context, `flag` checks for contradictions in the provided statement.
 
 ---
 
 ## Background Jobs (APScheduler)
 
-All jobs run inside the FastAPI process via APScheduler. Each job calls `beat()` when it completes so the dead man's switch can track it.
+All jobs run inside the FastAPI process. Each calls `beat()` on completion so the dead man's switch can track it.
 
 | Job | Schedule | What it does |
 |---|---|---|
 | `run_daily_ingestion` | Daily 7:00am | Fetches last 24h of Slack messages per org, 5-min gap between orgs |
 | `run_daily_briefings` | Daily 8:00am | Generates and caches morning briefing per org |
-| `run_micro_batch` | Every 30 min | Fetches last 30min of Slack messages — keeps memory current |
+| `run_micro_batch` | Every 30 min | Fetches last 30 min of Slack messages |
 | `_process_backfill_batch` | Every 2 min | Processes queued historical Slack backfill sources |
-| `_run_all_evals` | 1st of month, 6:00am | Runs golden evals against all orgs, scores memory quality |
+| `_run_all_evals` | 1st of month, 6:00am | Runs golden evals against all orgs |
 | `_run_all_health_checks` | Daily 6:30am | Checks Slack connection health per org |
 
 ---
 
 ## Dead Man's Switch
 
-Every background job calls `services/heartbeat.beat(process_name)` on completion. This writes a timestamp to the `process_heartbeats` table.
+Every background job calls `services/heartbeat.beat(process_name)` on completion, writing a timestamp to `process_heartbeats`.
 
-`scripts/watchdog.py` runs every 5 minutes via systemd timer. It calls `check_all()` and alerts if any process hasn't reported within 1.5× its expected interval.
+`scripts/watchdog.py` runs every 5 minutes via systemd timer, calls `check_all()`, and alerts if any process has not reported within 1.5 times its expected interval.
 
-The `/health` endpoint returns live heartbeat status for all processes alongside database connectivity. This is what UptimeRobot watches from outside.
+`/health` returns live heartbeat status for all processes alongside database connectivity. This is what UptimeRobot watches from outside.
 
-To add real alerting, fill in the `alert()` function in `scripts/watchdog.py` with a Slack webhook or Mailgun call.
+To add real alerting, fill in `alert()` in `scripts/watchdog.py` with a Slack webhook or Mailgun call.
 
 ---
 
@@ -264,7 +285,7 @@ To add real alerting, fill in the `alert()` function in `scripts/watchdog.py` wi
 ### Chat & Agent
 | Method | Path | Description |
 |---|---|---|
-| POST | `/chat/ask` | Ask a question — returns answer with cited source |
+| POST | `/chat/ask` | Ask a question, returns answer with cited source |
 | POST | `/agent/run` | Run an agent task (draft / flag) |
 
 ### Context & Evals
@@ -290,7 +311,7 @@ To add real alerting, fill in the `alert()` function in `scripts/watchdog.py` wi
 | GET | `/integrations/gmail/connect/{org_id}` | Start Gmail OAuth flow |
 | GET | `/integrations/gmail/callback` | Gmail OAuth callback |
 | POST | `/integrations/gmail/backfill/{org_id}` | Ingest Gmail history |
-| GET | `/integrations/status/{org_id}` | Full status: Gmail, last sync, memory count, queue size |
+| GET | `/integrations/status/{org_id}` | Gmail, last sync, memory count, queue size |
 
 ### Onboarding
 | Method | Path | Description |
@@ -354,15 +375,12 @@ psql earlyecho -c "CREATE EXTENSION IF NOT EXISTS vector;"
 # 6. Start the server (tables are auto-created on startup)
 uvicorn api.main:app --reload
 
-# 7. Open the dashboard
-# http://localhost:8000
+# 7. Open the dashboard at http://localhost:8000
 ```
 
----
+### Adding a column to an existing table
 
-## Adding a New Column to an Existing Table
-
-`Base.metadata.create_all()` only creates tables that don't exist yet. For columns added to existing tables, run an `ALTER TABLE` manually:
+`Base.metadata.create_all()` only creates tables that do not exist yet. For a column added to an existing table, run the `ALTER TABLE` manually:
 
 ```bash
 psql postgresql://localhost/earlyecho -c \
@@ -371,23 +389,36 @@ psql postgresql://localhost/earlyecho -c \
 
 ---
 
-## Production Deployment
+## Deployment
 
-Each client gets a dedicated DigitalOcean droplet running:
-- FastAPI via systemd (auto-restart on crash)
-- nginx as reverse proxy (HTTPS via certbot)
-- systemd timer for the watchdog (every 5 min)
+Each deployment runs on its own host with:
+
+- FastAPI under systemd, auto-restart on crash
+- nginx as reverse proxy, HTTPS via certbot
+- systemd timer for the watchdog, every 5 minutes
 - UptimeRobot watching `/health` from outside
 
-See `deploy/` for systemd unit files.
+See `deploy/` for the systemd unit files.
 
 ---
 
-## Phase 2 (Planned)
+## Known limitations
 
-- Docker + centralised control panel
-- Native PM tool integrations (Linear, Jira, Notion)
+Accepted deliberately, not forgotten.
+
+- **The critic's calibration is unmeasured.** It decides what enters memory, and nothing checks whether a 0.72 is meaningfully different from a 0.68. The thresholds that depend on those scores are therefore unvalidated too.
+- **Extraction precision is a development-set number.** The same 150 messages drove every change, there is no held-out split, and recall was never measured.
+- **Anything below 0.5 is rejected silently.** Nothing surfaces what was dropped, so a systematic extraction failure on a whole class of content would be invisible.
+- **Deduplication is exact name and type matching.** Two phrasings of the same fact are stored as two facts.
+- **The contradiction check is unspecified.** The pipeline runs one and routes conflicts to review, and the README does not say what counts as a contradiction, which means neither does the spec.
+- **The queue cap stops the pipeline.** At 20 pending items ingestion pauses, so a slow reviewer halts intake rather than degrading it.
+- **No migrations.** Schema changes on existing tables are manual `ALTER TABLE`, which does not survive more than one deployment.
+- **Single annotator.** The 150 labels, the eval pairs and the error analysis are all one person's.
+
+## Planned
+
+- Alembic migrations, replacing manual ALTER TABLE
+- Docker and a centralised control panel
+- Native integrations for Linear, Jira and Notion
 - Meeting transcript ingestion
-- Per-client managed API keys (no BYOK)
-- Flat capped pricing tier
-- Alembic migrations (replace manual ALTER TABLE)
+- Managed API keys, removing the BYOK requirement
